@@ -1,7 +1,7 @@
 import { cn } from "@/lib/cn";
 import { formatCents } from "@/lib/money";
 import { statusLabel } from "@/lib/sales/status";
-import type { CustomerAddOn, CustomerLine, CustomerTotals } from "@/lib/sales/views";
+import type { CustomerAddOn, CustomerLine, CustomerTotals } from "@/lib/sales/presentation";
 
 /** Server-rendered building blocks for customer quote / invoice / order pages. */
 
@@ -111,6 +111,21 @@ function sameAsChoices(notes: string, addOn: CustomerAddOn) {
   return notes.trim() === addOn.choices.map((c) => `${c.label}: ${c.value}`).join("\n");
 }
 
+/** A reduced price: the original struck through, then the price charged. */
+export function PriceWithOriginal({ cents, originalCents, className }: { cents: number; originalCents?: number | null; className?: string }) {
+  if (originalCents == null || originalCents <= cents) return <span className={className}>{formatMoney(cents)}</span>;
+  return (
+    <span className={className}>
+      <del className="mr-2 text-muted decoration-1">
+        <span className="sr-only">was </span>
+        {formatMoney(originalCents)}
+      </del>
+      <span className="sr-only">now </span>
+      {formatMoney(cents)}
+    </span>
+  );
+}
+
 export function LinesTable({
   lines,
   showUnit = true,
@@ -123,7 +138,7 @@ export function LinesTable({
       {/* Phones: stacked lines, so amounts are never cut off. */}
       <ul className="divide-y divide-stone border-y border-stone sm:hidden print:hidden">
         {lines.map((l, i) => (
-          <li key={i} className={cn("py-4", l.addOn && "border-l-2 border-bronze/50 pl-4")}>
+          <li key={i} className={cn("py-4", (l.addOn || l.nested) && "border-l-2 border-bronze/50 pl-4")}>
             {l.addOn ? <AddOnEyebrow /> : null}
             <div className="flex justify-between gap-4">
               <p
@@ -140,12 +155,12 @@ export function LinesTable({
                   l.kind === "DISCOUNT" && "text-success",
                 )}
               >
-                {formatMoney(l.lineTotalCents)}
+                <PriceWithOriginal cents={l.lineTotalCents} originalCents={l.originalLineTotalCents} />
               </p>
             </div>
             {l.quantity > 1 || l.addOn ? (
               <p className="mt-0.5 text-sm text-muted tabular-nums">
-                {l.quantity} × {formatMoney(l.unitPriceCents)}{l.addOn ? " each" : ""}
+                {l.quantity} × <PriceWithOriginal cents={l.unitPriceCents} originalCents={l.originalUnitPriceCents} />{l.addOn ? " each" : ""}
               </p>
             ) : null}
             {l.addOn ? <AddOnChoices addOn={l.addOn} /> : null}
@@ -183,8 +198,8 @@ export function LinesTable({
           <tbody>
             {lines.map((l, i) => (
               <tr key={i} className="border-b border-stone align-top">
-                <td className={cn("py-4 pr-4", l.addOn && "pl-5")}>
-                  <div className={cn(l.addOn && "border-l-2 border-bronze/50 pl-4")}>
+                <td className={cn("py-4 pr-4", (l.addOn || l.nested) && "pl-5")}>
+                  <div className={cn((l.addOn || l.nested) && "border-l-2 border-bronze/50 pl-4")}>
                     {l.addOn ? <AddOnEyebrow /> : null}
                     <p
                       className={cn(
@@ -203,7 +218,7 @@ export function LinesTable({
                 </td>
                 {showUnit ? (
                   <td className="py-4 pr-4 text-right tabular-nums">
-                    {formatMoney(l.unitPriceCents)}
+                    <PriceWithOriginal cents={l.unitPriceCents} originalCents={l.originalUnitPriceCents} className="inline-flex flex-col items-end" />
                   </td>
                 ) : null}
                 <td
@@ -212,7 +227,7 @@ export function LinesTable({
                     l.kind === "DISCOUNT" && "text-success",
                   )}
                 >
-                  {formatMoney(l.lineTotalCents)}
+                  <PriceWithOriginal cents={l.lineTotalCents} originalCents={l.originalLineTotalCents} className="inline-flex flex-col items-end" />
                 </td>
               </tr>
             ))}
@@ -241,6 +256,7 @@ export function TotalsBlock({
     cents: number;
     strong?: boolean;
     hide?: boolean;
+    good?: boolean;
   }> = [
     { label: "Subtotal", cents: totals.subtotalCents },
     {
@@ -260,6 +276,13 @@ export function TotalsBlock({
     },
     { label: "Tax", cents: totals.taxCents, hide: !totals.taxCents },
     { label: "Total", cents: totals.totalCents, strong: true },
+    // Only present when the quote shows discounts (see presentLines).
+    {
+      label: `Total savings${totals.savingsPercent ? ` (${totals.savingsPercent}%)` : ""}`,
+      cents: totals.savingsCents ?? 0,
+      hide: !totals.savingsCents || totals.savingsCents <= 0,
+      good: true,
+    },
     ...extra,
   ];
   return (
@@ -272,6 +295,7 @@ export function TotalsBlock({
             className={cn(
               "flex justify-between gap-6",
               r.strong && "border-t border-charcoal pt-3 text-lg font-semibold",
+              r.good && "font-medium text-success",
             )}
           >
             <dt>{r.label}</dt>

@@ -3,7 +3,7 @@ import type { Prisma, QuoteSource, QuoteStatus } from "@/generated/prisma/client
 import { prisma } from "@/lib/db";
 import { logActivity } from "@/lib/activity";
 import { formatCents } from "@/lib/money";
-import { parseAddOnLine, type AddOnLineDetails, type ConfigurationSnapshot } from "@/lib/pricing/snapshot";
+import { parseAddOnLine, parseSnapshot, type AddOnLineDetails, type ConfigurationSnapshot } from "@/lib/pricing/snapshot";
 import { adminRecipient, sendTemplateEmail, type SendResult } from "@/lib/email/send";
 import { getSettings, salesFlags } from "@/lib/settings";
 import { siteDateLong } from "@/lib/site-time";
@@ -19,7 +19,7 @@ import { createOrderFromRevision, type Actor } from "./orders";
 import { QUOTE_STATUS_LABELS } from "./status";
 import { newCustomerToken } from "./tokens";
 import { computeTotals, formatBps, lineTotal, normalizeUnitPrice, type DepositType, type LineInput, type LineKind, type Totals } from "./totals";
-import { configuredProductLines, linesFromSnapshot, type DraftLine } from "./configured-lines";
+import { cleanPriceOverrides, configuredProductLines, linesFromSnapshot, parseLinePricing, priceComponents, samePriceOverrides, savedPriceOverrides, withPriceOverrides, type DraftLine, type LinePricing } from "./configured-lines";
 import { loadConfigurableProduct } from "@/lib/pricing/load";
 import type { ConfigurationSelection } from "@/lib/pricing/types";
 
@@ -53,6 +53,7 @@ function lineCreates(lines: DraftLine[]) {
       configuration: (l.configuration ?? undefined) as Prisma.InputJsonValue | undefined,
       addOn: (l.addOn ?? undefined) as Prisma.InputJsonValue | undefined,
       configGroup: l.configGroup ?? null,
+      pricing: (l.pricing ?? undefined) as Prisma.InputJsonValue | undefined,
     };
   });
 }
@@ -240,10 +241,11 @@ export interface RevisionLineInput {
   /**
    * A configured catalog product (kind PRODUCT): the choices, not prices.
    * `changed` = re-price with the current catalog (the server runs the
-   * product page's pricing engine); unchanged = keep its saved lines as-is.
-   * `overrideTotalCents` (per piece) replaces the calculated total.
+   * product page's pricing engine); unchanged = keep its saved prices.
+   * `priceOverrides`: the quoted unit price of each part an admin changed,
+   * keyed by LinePricing.key (applied to the server's own calculation).
    */
-  configured?: { selection: ConfigurationSelection; overrideTotalCents: number | null; changed: boolean } | null;
+  configured?: { selection: ConfigurationSelection; priceOverrides: Record<string, number>; changed: boolean } | null;
 }
 
 export interface RevisionInput {
@@ -261,6 +263,9 @@ export interface RevisionInput {
   depositPercentBps: number | null;
   depositAmountCents: number | null;
   taxCents: number;
+  /** Customer-facing display (admins always see every price). Absent = unchanged. */
+  showDiscounts?: boolean;
+  showItemizedPricing?: boolean;
   lines: RevisionLineInput[];
 }
 
@@ -299,35 +304,46 @@ export async function saveRevision(actor: Actor, quoteId: string, input: Revisio
 
     if (l.configured && l.kind === "PRODUCT" && productId) {
       const group = src?.configGroup && src.productId === productId ? src.configGroup : null;
-      if (!l.configured.changed && group && src && src.quantity === l.quantity) {
-        // Unchanged configuration: keep exactly what was priced (no silent re-pricing).
-        for (const g of groupLines.filter((x) => x.configGroup === group && x.revisionId === src.revisionId)) {
-          keptGroupLineIds.add(g.id);
-          lines.push({
-            kind: g.kind as LineKind,
-            description: g.id === src.id ? l.description : g.description,
-            notes: g.notes,
-            quantity: g.quantity,
-            unitPriceCents: g.unitPriceCents,
-            taxable: l.taxable,
-            productId: g.productId,
-            configuration: g.configuration as ConfigurationSnapshot | null,
-            addOn: parseAddOnLine(g.addOn),
-            configGroup: group,
-          });
+      const saved = group && src ? groupLines.filter((x) => x.configGroup === group && x.revisionId === src.revisionId) : [];
+      const savedSnapshot = src && saved.length ? parseSnapshot(src.configuration) : null;
+      if (!l.configured.changed && group && src && savedSnapshot) {
+        const overrides = cleanPriceOverrides(l.configured.priceOverrides, priceComponents(savedSnapshot));
+        const before = savedPriceOverrides(savedSnapshot);
+        for (const g of groupLines.filter((x) => x.configGroup === group)) keptGroupLineIds.add(g.id);
+        if (src.quantity === l.quantity && samePriceOverrides(before, overrides)) {
+          // Unchanged: keep exactly what was priced (no silent re-pricing).
+          for (const g of saved) {
+            lines.push({
+              kind: g.kind as LineKind,
+              description: g.id === src.id ? l.description : g.description,
+              notes: g.notes,
+              quantity: g.quantity,
+              unitPriceCents: g.unitPriceCents,
+              taxable: l.taxable,
+              productId: g.productId,
+              configuration: g.configuration as ConfigurationSnapshot | null,
+              addOn: parseAddOnLine(g.addOn),
+              configGroup: group,
+              pricing: parseLinePricing(g.pricing),
+            });
+          }
+          continue;
         }
+        // New prices or quantity for the same configuration: the saved calculated prices stay (no catalog re-pricing).
+        const snapshot = withPriceOverrides(savedSnapshot, overrides);
+        for (const d of linesFromSnapshot(snapshot, l.quantity, group, overrides)) lines.push(d.kind === "PRODUCT" ? { ...d, description: l.description, taxable: l.taxable } : { ...d, taxable: l.taxable });
+        configChanges.push(...overrideChanges(l.description, savedSnapshot, before, overrides, src.quantity !== l.quantity ? `× ${src.quantity} → × ${l.quantity}` : null));
         continue;
       }
       // New or changed configuration: priced by the server with the product page's engine — never browser prices.
       const product = await loadConfigurableProduct({ id: productId }, { activeOnly: false });
       if (!product) throw new SalesError(`“${l.description}” is no longer in the catalog. Remove the line or add it as a custom line.`);
-      const priced = configuredProductLines(product, l.configured.selection, { quantity: l.quantity, overrideTotalCents: l.configured.overrideTotalCents, configGroup: group ?? newConfigGroup() });
+      const priced = configuredProductLines(product, l.configured.selection, { quantity: l.quantity, priceOverrides: l.configured.priceOverrides, configGroup: group ?? newConfigGroup() });
       if (!priced.ok) throw new SalesError(`${l.description}: ${priced.message}`);
-      if (src) for (const g of groupLines.filter((x) => x.configGroup === group)) keptGroupLineIds.add(g.id);
+      if (group) for (const g of groupLines.filter((x) => x.configGroup === group)) keptGroupLineIds.add(g.id);
       for (const d of priced.lines) lines.push(d.kind === "PRODUCT" ? { ...d, description: l.description, taxable: l.taxable } : { ...d, taxable: l.taxable });
-      configChanges.push(
-        `configured ${l.description} × ${l.quantity}: ${formatCents(priced.calculatedTotalCents ?? 0)} each${l.configured.overrideTotalCents != null ? ` → override ${formatCents(l.configured.overrideTotalCents)} each` : ""}`,
-      );
+      configChanges.push(`configured ${l.description} × ${l.quantity}: ${formatCents(priced.calculatedTotalCents ?? 0)} each`);
+      configChanges.push(...overrideChanges(l.description, priced.snapshot, {}, priced.snapshot.quotePricing?.priceOverrides ?? {}, null));
       continue;
     }
 
@@ -379,6 +395,8 @@ export async function saveRevision(actor: Actor, quoteId: string, input: Revisio
         leadTime: input.leadTime,
         estimatedCompletion: input.estimatedCompletion,
         deliveryDetails: input.deliveryDetails,
+        ...(input.showDiscounts != null ? { showDiscounts: input.showDiscounts } : {}),
+        ...(input.showItemizedPricing != null ? { showItemizedPricing: input.showItemizedPricing } : {}),
         ...deposit,
         ...totalsFields(totals),
         lineItems: { create: lineCreates(lines) },
@@ -397,6 +415,17 @@ export async function saveRevision(actor: Actor, quoteId: string, input: Revisio
     );
   }
   return totals;
+}
+
+/** Audit lines for manual price overrides on a configured product: "Ridge Table — Dining Chairs: calculated $192.50 → quoted $150.00 each". */
+function overrideChanges(description: string, s: ConfigurationSnapshot, before: Record<string, number>, after: Record<string, number>, quantityChange: string | null): string[] {
+  const out: string[] = quantityChange ? [`${description} ${quantityChange}`] : [];
+  for (const c of priceComponents(s)) {
+    if (before[c.key] === after[c.key]) continue;
+    const label = c.key === "base" ? description : `${description} — ${c.description}`;
+    out.push(after[c.key] == null ? `${label}: reset to calculated ${formatCents(Math.abs(c.calculatedUnitCents))}` : `${label}: calculated ${formatCents(Math.abs(c.calculatedUnitCents))} → quoted ${formatCents(after[c.key]!)} each`);
+  }
+  return out;
 }
 
 /** Start a new DRAFT revision from the latest one (sent revisions stay untouched). */
@@ -427,6 +456,8 @@ export async function createRevision(actor: Actor, quoteId: string) {
         depositPercentBps: prev.depositPercentBps,
         depositAmountCents: prev.depositAmountCents,
         taxCents: prev.taxCents,
+        showDiscounts: prev.showDiscounts,
+        showItemizedPricing: prev.showItemizedPricing,
         subtotalCents: prev.subtotalCents,
         discountCents: prev.discountCents,
         deliveryCents: prev.deliveryCents,
@@ -449,6 +480,7 @@ export async function createRevision(actor: Actor, quoteId: string) {
             configuration: (l.configuration ?? undefined) as Prisma.InputJsonValue | undefined,
             addOn: (l.addOn ?? undefined) as Prisma.InputJsonValue | undefined,
             configGroup: l.configGroup,
+            pricing: (l.pricing ?? undefined) as Prisma.InputJsonValue | undefined,
           })),
         },
       },
@@ -599,8 +631,10 @@ export interface AcceptedSnapshot {
   method: "online" | "manual";
   agreements: string[];
   customer: { name: string; email: string; phone: string | null; address: string | null };
-  lines: Array<{ kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; lineTotalCents: number; addOn?: AddOnLineDetails | null }>;
+  lines: Array<{ kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; lineTotalCents: number; addOn?: AddOnLineDetails | null; configGroup?: string | null; pricing?: LinePricing | null }>;
   totals: Totals;
+  /** How prices were shown to the customer when they accepted (absent on older acceptances = everything shown). */
+  display?: { showDiscounts: boolean; showItemizedPricing: boolean };
   deposit: { type: string; percentBps: number | null; amountCents: number | null; label: string };
   terms: string | null;
   expiresAt: string | null;
@@ -628,7 +662,8 @@ function acceptedSnapshot(quote: { number: string | null }, rev: RevisionWithLin
     customer: { name: rev.customerName, email: rev.customerEmail, phone: rev.customerPhone, address: rev.customerAddress },
     lines: [...rev.lineItems]
       .sort((a, b) => a.position - b.position)
-      .map((l) => ({ kind: l.kind, description: l.description, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents, ...(l.addOn ? { addOn: parseAddOnLine(l.addOn) } : {}) })),
+      .map((l) => ({ kind: l.kind, description: l.description, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents, ...(l.addOn ? { addOn: parseAddOnLine(l.addOn) } : {}), ...(l.configGroup ? { configGroup: l.configGroup, pricing: parseLinePricing(l.pricing) } : {}) })),
+    display: { showDiscounts: rev.showDiscounts, showItemizedPricing: rev.showItemizedPricing },
     totals: {
       subtotalCents: rev.subtotalCents,
       discountCents: rev.discountCents,
@@ -855,6 +890,7 @@ export async function duplicateQuote(actor: Actor, quoteId: string) {
     configuration: l.configuration as ConfigurationSnapshot | null,
     addOn: parseAddOnLine(l.addOn),
     configGroup: l.configGroup,
+    pricing: parseLinePricing(l.pricing),
   }));
   const copy = await prisma.$transaction(async (tx) => {
     const q = await createQuoteRecord(tx, {
@@ -882,6 +918,8 @@ export async function duplicateQuote(actor: Actor, quoteId: string) {
           leadTime: rev.leadTime,
           estimatedCompletion: rev.estimatedCompletion,
           deliveryDetails: rev.deliveryDetails,
+          showDiscounts: rev.showDiscounts,
+          showItemizedPricing: rev.showItemizedPricing,
           ...deposit,
           ...totalsFields(computeTotals(lines as LineInput[], deposit, rev.taxCents)),
         },

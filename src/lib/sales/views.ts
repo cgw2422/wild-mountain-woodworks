@@ -11,6 +11,7 @@ import { financingAmountFor, invoiceMoney, netPaid, pendingAmount } from "./ledg
 import { PAYMENT_TYPE_LABELS, PRODUCTION_STATUS_LABELS, deliveryMethodLabel, isFinancingMethod, stripeMethodName, type PaymentTypeValue, type ProductionStatusValue } from "./status";
 import { isTokenShape } from "./tokens";
 import type { LineKind } from "./totals";
+import { displaySettingsOf, presentLines, type CustomerAddOn, type CustomerTotals, type DisplaySettings, type SourceLine } from "./presentation";
 
 /**
  * Customer-safe views for /quote/[token], /invoice/[token] and
@@ -19,22 +20,7 @@ import type { LineKind } from "./totals";
  * estimates, staff names, production notes or other customers' data.
  */
 
-export interface CustomerLine {
-  kind: LineKind;
-  description: string;
-  notes: string | null;
-  quantity: number;
-  unitPriceCents: number;
-  lineTotalCents: number;
-  /** A configured add-on of the product line above it (e.g. Dining Chairs and their choices). */
-  addOn?: CustomerAddOn | null;
-}
-
-export interface CustomerAddOn {
-  name: string;
-  forProduct: string;
-  choices: Array<{ label: string; value: string }>;
-}
+export type { CustomerAddOn, CustomerLine, CustomerTotals } from "./presentation";
 
 /** Customer-safe add-on details: names and choices only (no ids). */
 export function customerAddOn(value: unknown): CustomerAddOn | null {
@@ -42,19 +28,18 @@ export function customerAddOn(value: unknown): CustomerAddOn | null {
   return a ? { name: a.name, forProduct: a.parentProduct.name, choices: a.choices.map((c) => ({ label: c.label, value: c.value })) } : null;
 }
 
-export interface CustomerTotals {
-  subtotalCents: number;
-  discountCents: number;
-  deliveryCents: number;
-  otherChargesCents: number;
-  taxCents: number;
-  totalCents: number;
-}
+type StoredLine = { position: number; kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; lineTotalCents: number; addOn?: unknown; configGroup?: string | null; pricing?: unknown };
 
-function lines(rows: Array<Omit<CustomerLine, "addOn"> & { position: number; addOn?: unknown }>): CustomerLine[] {
-  return [...rows]
+/**
+ * The lines and totals a customer sees, by the revision's display settings
+ * (presentLines). Calculated prices never pass through except as a
+ * struck-through original price when discounts are shown.
+ */
+function present(rows: StoredLine[], totals: CustomerTotals, settings: DisplaySettings) {
+  const source: SourceLine[] = [...rows]
     .sort((a, b) => a.position - b.position)
-    .map((l) => ({ kind: l.kind, description: l.description, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents, addOn: customerAddOn(l.addOn) }));
+    .map((l) => ({ kind: l.kind as LineKind, description: l.description, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents, addOn: customerAddOn(l.addOn), configGroup: l.configGroup ?? null, pricing: l.pricing }));
+  return presentLines(source, totals, settings);
 }
 
 async function business() {
@@ -86,6 +71,9 @@ export async function loadCustomerQuote(token: string) {
   const rev = customerRevisionOf(quote.revisions);
   const [biz, settings] = await Promise.all([business(), getSettings()]);
   const stripe = salesFlags(settings).stripeInvoicing;
+  const shown = rev
+    ? present(rev.lineItems, { subtotalCents: rev.subtotalCents, discountCents: rev.discountCents, deliveryCents: rev.deliveryCents, otherChargesCents: rev.otherChargesCents, taxCents: rev.taxCents, totalCents: rev.totalCents }, displaySettingsOf(rev))
+    : null;
   const view = {
     business: biz,
     number: quote.number ?? quote.reference,
@@ -98,8 +86,8 @@ export async function loadCustomerQuote(token: string) {
           sentAt: rev.sentAt,
           expiresAt: rev.expiresAt,
           customer: { name: rev.customerName, email: rev.customerEmail, phone: rev.customerPhone, address: rev.customerAddress },
-          lines: lines(rev.lineItems as Array<Omit<CustomerLine, "addOn"> & { position: number; addOn?: unknown }>),
-          totals: { subtotalCents: rev.subtotalCents, discountCents: rev.discountCents, deliveryCents: rev.deliveryCents, otherChargesCents: rev.otherChargesCents, taxCents: rev.taxCents, totalCents: rev.totalCents } satisfies CustomerTotals,
+          lines: shown!.lines,
+          totals: shown!.totals,
           depositCents: rev.depositCents,
           balanceCents: rev.balanceCents,
           depositLabel: depositLabel(rev),
@@ -235,7 +223,7 @@ export async function customerInvoiceView(token: string) {
       lineItems: true,
       order: { select: { number: true, customerToken: true, productionStatus: true, paymentStatus: true, deliveryAddress: true, deliveryDate: true, deliveryWindow: true, deliveryMethod: true, deliveryNotes: true, estimatedCompletion: true } },
       quote: { select: { number: true } },
-      revision: { select: { terms: true } },
+      revision: { select: { terms: true, showDiscounts: true, showItemizedPricing: true } },
       payments: true,
     },
   });
@@ -244,6 +232,8 @@ export async function customerInvoiceView(token: string) {
   const online = salesFlags(settings).onlinePayments;
   const summary = invoiceSummary(invoice, online, `/invoice/${token}/pay`, financingOffered(settings) ? `/invoice/${token}/finance` : null);
   const order = invoice.order;
+  // Shown the way the accepted quote showed its prices (manual invoices: everything).
+  const shown = present(invoice.lineItems, { subtotalCents: invoice.subtotalCents, discountCents: invoice.discountCents, deliveryCents: invoice.deliveryCents, otherChargesCents: invoice.otherChargesCents, taxCents: invoice.taxCents, totalCents: invoice.totalCents }, displaySettingsOf(invoice.revision));
   return {
     business: biz,
     ...summary,
@@ -258,8 +248,8 @@ export async function customerInvoiceView(token: string) {
     delivery: order
       ? { address: order.deliveryAddress, date: order.deliveryDate, window: order.deliveryWindow, method: deliveryMethodLabel(order.deliveryMethod), notes: order.deliveryNotes, estimatedCompletion: order.estimatedCompletion }
       : null,
-    lines: lines(invoice.lineItems as Array<Omit<CustomerLine, "addOn"> & { position: number; addOn?: unknown }>),
-    totals: { subtotalCents: invoice.subtotalCents, discountCents: invoice.discountCents, deliveryCents: invoice.deliveryCents, otherChargesCents: invoice.otherChargesCents, taxCents: invoice.taxCents, totalCents: invoice.totalCents } satisfies CustomerTotals,
+    lines: shown.lines,
+    totals: shown.totals,
     customerNotes: invoice.customerNotes,
     terms: invoice.revision?.terms ?? null,
     payments: customerPayments(invoice.payments),
@@ -294,7 +284,7 @@ export async function customerOrderView(token: string) {
       items: true,
       payments: true,
       quote: { select: { number: true, customerToken: true } },
-      acceptedRevision: { select: { acceptedAt: true } },
+      acceptedRevision: { select: { acceptedAt: true, showDiscounts: true, showItemizedPricing: true } },
       invoices: { where: { status: { not: "DRAFT" } }, orderBy: { createdAt: "asc" }, include: { payments: true } },
       statusEvents: { orderBy: { createdAt: "asc" }, select: { id: true, toStatus: true, createdAt: true } },
       files: { where: { customerVisible: true }, include: { media: { select: { url: true, originalName: true, mimeType: true } } } },
@@ -355,9 +345,11 @@ export async function customerOrderView(token: string) {
     customerNotes: order.customerNotes,
     customer: { name: order.customerName, address: order.deliveryAddress },
     quote: order.quote?.customerToken ? { number: order.quote.number, href: `/quote/${order.quote.customerToken}` } : null,
-    items: [...order.items]
-      .sort((a, b) => a.position - b.position)
-      .map((i) => ({ kind: i.kind, description: i.description ?? i.productName, notes: i.notes, quantity: i.quantity, unitPriceCents: i.unitPriceCents, lineTotalCents: i.lineTotalCents, addOn: customerAddOn(i.addOn) })),
+    items: present(
+      order.items.map((i) => ({ ...i, description: i.description ?? i.productName })),
+      { subtotalCents: order.subtotalCents, discountCents: order.discountCents, deliveryCents: 0, otherChargesCents: 0, taxCents: order.taxCents, totalCents: order.totalCents },
+      displaySettingsOf(order.acceptedRevision),
+    ).lines,
     totalCents: order.totalCents,
     depositCents: order.depositCents,
     paidCents: paid,

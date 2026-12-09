@@ -79,7 +79,7 @@ describe.skipIf(!hasTestDb)("admin quote builder: configuring catalog products",
     taxCents: 0,
     lines,
   });
-  const configuredLine = (sel: Selection, opts: { quantity?: number; override?: number | null; changed?: boolean; sourceId?: string | null; unitPriceCents?: number } = {}) => ({
+  const configuredLine = (sel: Selection, opts: { quantity?: number; overrides?: Record<string, number>; changed?: boolean; sourceId?: string | null; unitPriceCents?: number } = {}) => ({
     sourceId: opts.sourceId ?? null,
     kind: "PRODUCT" as const,
     description: "The Ridge Dining Table",
@@ -88,7 +88,7 @@ describe.skipIf(!hasTestDb)("admin quote builder: configuring catalog products",
     unitPriceCents: opts.unitPriceCents ?? 0,
     taxable: true,
     productId: seeded.product.id,
-    configured: { selection: sel, overrideTotalCents: opts.override ?? null, changed: opts.changed ?? true },
+    configured: { selection: sel, priceOverrides: opts.overrides ?? {}, changed: opts.changed ?? true },
   });
   const draft = async (quoteId: string) =>
     prisma.quoteRevision.findFirstOrThrow({ where: { quoteId, status: "DRAFT" }, orderBy: { number: "desc" }, include: { lineItems: { orderBy: { position: "asc" } } } });
@@ -114,15 +114,29 @@ describe.skipIf(!hasTestDb)("admin quote builder: configuring catalog products",
     const group = rev.lineItems[0]!.configGroup;
     expect(group).toMatch(/^cfg_/);
     expect(rev.lineItems.every((l) => l.configGroup === group)).toBe(true);
-    expect(rev.lineItems.map((l) => [l.kind, l.description, l.quantity])).toEqual([
-      ["PRODUCT", "The Ridge Dining Table", 2],
-      ["ADDON", "Matching Bench", 2],
-      ["ADDON", "Add Dining Chairs", 12],
+    // The piece at its base price, each priced option, then the add-ons — every part priced on its own.
+    expect(rev.lineItems.map((l) => [l.kind, l.description, l.quantity, l.unitPriceCents])).toEqual([
+      ["PRODUCT", "The Ridge Dining Table", 2, 120000],
+      ["ADDON", "Size — 84 × 38", 2, 30000],
+      ["ADDON", "Wood — Walnut", 2, 60000],
+      ["ADDON", "Base — Match Tabletop", 2, 75000],
+      ["ADDON", "Matching Bench", 2, 35000],
+      ["ADDON", "Add Dining Chairs", 12, 19250],
+    ]);
+    expect(rev.lineItems.map((l) => l.pricing)).toEqual([
+      { key: "base", calculatedUnitCents: 120000 },
+      { key: `option:${seeded.ids.size}`, calculatedUnitCents: 30000 },
+      { key: `option:${seeded.ids.wood}`, calculatedUnitCents: 60000 },
+      { key: `option:${base.id}`, calculatedUnitCents: 75000 },
+      { key: `addon:${seeded.ids.bench}`, calculatedUnitCents: 35000 },
+      { key: `addon:${chairs.id}`, calculatedUnitCents: 19250 },
     ]);
     expect(rev.lineItems[0]!.notes).toBe("Size: 84 × 38\nWood: Walnut\nBase: Match Tabletop");
     const snap = parseSnapshot(rev.lineItems[0]!.configuration)!;
     expect(selectionFromSnapshot(snap)).toMatchObject({ options: sel.options, addOns: sel.addOns, addOnOptions: sel.addOnOptions });
-    expect(snap.quotePricing).toEqual({ calculatedTotalCents: site.totalCents, overrideTotalCents: null });
+    expect(snap.quotePricing).toEqual({ calculatedTotalCents: site.totalCents, priceOverrides: {} });
+    // Defaults for the customer view: everything shown, as before these settings existed.
+    expect([rev.showDiscounts, rev.showItemizedPricing]).toEqual([true, true]);
   });
 
   it("re-prices when the configuration changes, keeps saved prices when it doesn't, and never trusts a browser price", async () => {
@@ -152,27 +166,139 @@ describe.skipIf(!hasTestDb)("admin quote builder: configuring catalog products",
     await expect(quotes.saveRevision(admin, q.id, revisionInput([configuredLine({ options: {}, addOns: {} })]))).rejects.toThrow(/choose a size/i);
   });
 
-  it("applies a manual price override but keeps the calculated price internally", async () => {
+  it("overrides any part's unit price on its own (lower, higher or $0) and keeps every calculated price internally", async () => {
     const q = await newQuote();
     const sel = selection();
-    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { quantity: 2, override: 450000 })]));
+    const overrides = { base: 100000, [`option:${base.id}`]: 0, [`addon:${chairs.id}`]: 20000, "addon:not-a-part": 5 };
+    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { quantity: 2, overrides })]));
     const rev = await draft(q.id);
-    expect(rev.totalCents).toBe(2 * 450000);
-    const snap = parseSnapshot(rev.lineItems[0]!.configuration)!;
-    const calculated = priceConfiguration((await loadConfigurableProduct({ id: seeded.product.id }))!, sel).totalCents;
-    expect(snap.quotePricing).toEqual({ calculatedTotalCents: calculated, overrideTotalCents: 450000 });
-    // Add-ons keep their prices; the table line takes the rest.
-    const addOns = rev.lineItems.filter((l) => l.kind === "ADDON").reduce((s, l) => s + l.lineTotalCents, 0);
-    expect(rev.lineItems[0]!.lineTotalCents).toBe(900000 - addOns);
-    // Never below the add-ons on the piece.
-    await expect(quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { override: 1000 })]))).rejects.toThrow(/can't be less than this piece's add-ons/);
+    const site = priceConfiguration((await loadConfigurableProduct({ id: seeded.product.id }))!, sel).totalCents!;
+    // Per table: $1,000 base (was $1,200), match tabletop $0 (was $750), chairs 6 × $200 (were $192.50).
+    const perTable = 100000 + 30000 + 60000 + 0 + 35000 + 6 * 20000;
+    expect(rev.totalCents).toBe(2 * perTable);
+    const byKey = Object.fromEntries(rev.lineItems.map((l) => [(l.pricing as { key: string }).key, l]));
+    expect(byKey.base).toMatchObject({ unitPriceCents: 100000, lineTotalCents: 200000, pricing: { calculatedUnitCents: 120000 } });
+    // Set to $0, it stays a line so the change is visible (and can be shown struck through).
+    expect(byKey[`option:${base.id}`]).toMatchObject({ unitPriceCents: 0, pricing: { calculatedUnitCents: 75000 } });
+    // Multi-unit: the unit price changes and the extended total follows.
+    expect(byKey[`addon:${chairs.id}`]).toMatchObject({ quantity: 12, unitPriceCents: 20000, lineTotalCents: 240000, pricing: { calculatedUnitCents: 19250 } });
+    const snap = parseSnapshot(byKey.base!.configuration)!;
+    // Unknown parts are dropped; the calculated total stays for reference.
+    expect(snap.quotePricing).toEqual({ calculatedTotalCents: site, priceOverrides: { base: 100000, [`option:${base.id}`]: 0, [`addon:${chairs.id}`]: 20000 } });
 
-    // The customer sees the quoted prices only — never the calculated one.
+    // Changing only prices keeps the saved calculated prices — even after the catalog changes.
+    await prisma.product.update({ where: { id: seeded.product.id }, data: { basePriceCents: 150000 } });
+    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { quantity: 2, changed: false, sourceId: byKey.base!.id, overrides: { base: 110000 } })]));
+    let after = await draft(q.id);
+    expect(after.lineItems[0]).toMatchObject({ unitPriceCents: 110000, pricing: { key: "base", calculatedUnitCents: 120000 } });
+    expect(after.totalCents).toBe(2 * (site - 10000));
+    // Reset all: back to the calculated prices.
+    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { quantity: 2, changed: false, sourceId: after.lineItems[0]!.id })]));
+    after = await draft(q.id);
+    expect(after.totalCents).toBe(2 * site);
+    expect(after.lineItems.every((l) => (l.pricing as { calculatedUnitCents: number }).calculatedUnitCents === l.unitPriceCents)).toBe(true);
+
+    const log = await prisma.activityLog.findFirstOrThrow({ where: { type: "quote.pricing_changed", entityId: q.id }, orderBy: { createdAt: "desc" } });
+    expect(log.message).toMatch(/reset to calculated \$1,200/);
+  });
+
+  it("keeps the automatic sale separate from manual discounts", async () => {
+    await prisma.product.update({ where: { id: seeded.product.id }, data: { saleEnabled: true, saleType: "PERCENT", salePercentBps: 2000, saleStartsAt: new Date(Date.now() - 86_400_000), saleEndsAt: new Date(Date.now() + 86_400_000) } });
+    const q = await newQuote();
+    const sel = selection({ addOns: {}, addOnOptions: {} });
+    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { overrides: { [`option:${seeded.ids.wood}`]: 50000 } })]));
+    const rev = await draft(q.id);
+    const sale = rev.lineItems.find((l) => l.kind === "DISCOUNT")!;
+    expect(sale).toMatchObject({ description: "Sale (20% off) — The Ridge Dining Table", unitPriceCents: -24000, pricing: { key: "sale", calculatedUnitCents: -24000 } });
+    const { pricingSummary } = await import("@/lib/sales/presentation");
+    expect(pricingSummary(rev.lineItems.map((l) => ({ ...l, kind: l.kind as "PRODUCT" })))).toMatchObject({ saleSavingsCents: 24000, manualDiscountCents: 10000, totalSavingsCents: 34000 });
+    // An edited sale amount no longer advertises the sale's percentage.
+    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(sel, { changed: false, sourceId: rev.lineItems[0]!.id, overrides: { sale: 30000 } })]));
+    const edited = (await draft(q.id)).lineItems.find((l) => l.kind === "DISCOUNT")!;
+    expect(edited).toMatchObject({ description: "Sale — The Ridge Dining Table", unitPriceCents: -30000 });
+  });
+
+  it("shows customers original prices and savings, or final prices only, itemized or as one package — on the quote, order and invoice", async () => {
+    await prisma.product.update({ where: { id: seeded.product.id }, data: { saleEnabled: true, saleType: "PERCENT", salePercentBps: 2000, saleStartsAt: new Date(Date.now() - 86_400_000), saleEndsAt: new Date(Date.now() + 86_400_000) } });
+    const q = await newQuote();
+    const sel = selection();
+    const lines = [configuredLine(sel, { overrides: { [`addon:${chairs.id}`]: 15000 } }), { sourceId: null, kind: "DELIVERY" as const, description: "Delivery", notes: null, quantity: 1, unitPriceCents: 25000, taxable: false, productId: null }];
+    const save = async (display: { showDiscounts: boolean; showItemizedPricing: boolean }) => {
+      await quotes.saveRevision(admin, q.id, { ...revisionInput(lines), ...display });
+      await quotes.sendQuote(admin, q.id);
+      const quote = await prisma.quoteRequest.findUniqueOrThrow({ where: { id: q.id } });
+      const view = (await loadCustomerQuote(quote.customerToken!))!.view;
+      await quotes.createRevision(admin, q.id);
+      return view;
+    };
+    const site = priceConfiguration((await loadConfigurableProduct({ id: seeded.product.id }))!, sel);
+    const quoted = site.totalCents! - 6 * (19250 - 15000);
+
+    // 1. Discounts shown, itemized: chairs struck through at $192.50, the sale line, total savings.
+    let view = await save({ showDiscounts: true, showItemizedPricing: true });
+    let r = view.revision!;
+    expect(r.totals.totalCents).toBe(quoted + 25000);
+    expect(r.lines.find((l) => l.description === "Add Dining Chairs")).toMatchObject({ unitPriceCents: 15000, originalUnitPriceCents: 19250, originalLineTotalCents: 6 * 19250, nested: true });
+    expect(r.lines.find((l) => l.kind === "DISCOUNT")).toMatchObject({ lineTotalCents: -site.savingsCents });
+    expect(r.totals.savingsCents).toBe(site.savingsCents + 6 * 4250);
+    expect(r.totals.savingsPercent).toBe(Math.floor(((site.savingsCents + 6 * 4250) * 100) / (r.totals.subtotalCents + 6 * 4250)));
+
+    // 2. Final prices only: no originals, no sale line (folded into the piece), no savings — same total.
+    view = await save({ showDiscounts: false, showItemizedPricing: true });
+    r = view.revision!;
+    expect(r.totals.totalCents).toBe(quoted + 25000);
+    expect(r.lines.some((l) => l.kind === "DISCOUNT" || l.originalUnitPriceCents != null)).toBe(false);
+    expect(r.totals).toMatchObject({ discountCents: 0 });
+    expect(r.totals.savingsCents).toBeUndefined();
+    expect(r.lines[0]).toMatchObject({ kind: "PRODUCT", lineTotalCents: 120000 - site.savingsCents });
+    expect(r.lines.reduce((s, l) => s + l.lineTotalCents, 0)).toBe(r.totals.totalCents);
+    const json = JSON.stringify(view);
+    for (const hidden of ["19250", "1925", "pricing", "calculated", "Sale"]) expect(json).not.toContain(hidden);
+
+    // 3. Package price: one line with the whole configuration (chairs included), no component prices.
+    view = await save({ showDiscounts: false, showItemizedPricing: false });
+    r = view.revision!;
+    expect(r.lines).toHaveLength(2);
+    expect(r.lines[0]).toMatchObject({ description: "The Ridge Dining Table", quantity: 1, lineTotalCents: quoted, unitPriceCents: quoted });
+    expect(r.lines[0]!.notes).toBe("Size: 84 × 38\nWood: Walnut\nBase: Match Tabletop\nMatching Bench: 1\nAdd Dining Chairs: 6 — Chair Style: X Back");
+    expect(r.lines[1]).toMatchObject({ description: "Delivery", lineTotalCents: 25000 });
+    expect(JSON.stringify(view)).not.toContain("15000");
+
+    // 4. Package with discounts: the package's original price struck through.
+    view = await save({ showDiscounts: true, showItemizedPricing: false });
+    r = view.revision!;
+    expect(r.lines[0]).toMatchObject({ lineTotalCents: quoted, originalLineTotalCents: site.totalCents! + site.savingsCents });
+    expect(r.totals.savingsCents).toBe(site.savingsCents + 6 * 4250);
+
+    // The order and invoice keep showing prices the way the accepted quote did.
+    await quotes.saveRevision(admin, q.id, { ...revisionInput(lines), showDiscounts: false, showItemizedPricing: false });
     await quotes.sendQuote(admin, q.id);
     const quote = await prisma.quoteRequest.findUniqueOrThrow({ where: { id: q.id } });
-    const view = (await loadCustomerQuote(quote.customerToken!))!.view;
-    expect(view.revision!.totals.totalCents).toBe(900000);
-    expect(JSON.stringify(view)).not.toContain(String(calculated));
+    const accepted = await quotes.acceptQuote(quote.customerToken!, { revisionNumber: 5, name: "Pat Lee", agreeTerms: true, agreeDeposit: true }, meta);
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: accepted.order.id }, include: { items: true } });
+    expect(order.items.filter((i) => i.pricing).length).toBe(order.items.length - 1);
+    const orderView = (await customerOrderView(order.customerToken!))!;
+    expect(orderView.items.map((i) => i.description)).toEqual(["The Ridge Dining Table", "Delivery"]);
+    expect(orderView.items[0]).toMatchObject({ lineTotalCents: quoted });
+    const invoice = await prisma.invoice.findFirstOrThrow({ where: { orderId: order.id } });
+    const invoiceView = (await customerInvoiceView(invoice.publicToken!))!;
+    expect(invoiceView.lines).toHaveLength(2);
+    expect(invoiceView.totals).toMatchObject({ totalCents: quoted + 25000, discountCents: 0 });
+    expect(JSON.stringify(invoiceView)).not.toContain("19250");
+    const acceptedSnap = (await prisma.quoteRevision.findFirstOrThrow({ where: { quoteId: q.id, status: "ACCEPTED" } })).acceptedSnapshot as { display: unknown };
+    expect(acceptedSnap.display).toEqual({ showDiscounts: false, showItemizedPricing: false });
+  });
+
+  it("reopens an older single total override as a base price override, quoting the same amount", async () => {
+    const { savedPriceOverrides, linesFromSnapshot } = await import("@/lib/sales/configured-lines");
+    const { lineTotal } = await import("@/lib/sales/totals");
+    const q = await newQuote();
+    await quotes.saveRevision(admin, q.id, revisionInput([configuredLine(selection())]));
+    const snap = parseSnapshot((await draft(q.id)).lineItems[0]!.configuration)!;
+    const legacy = { ...snap, quotePricing: { calculatedTotalCents: snap.totalCents, overrideTotalCents: 450000 } };
+    const overrides = savedPriceOverrides(legacy);
+    expect(Object.keys(overrides)).toEqual(["base"]);
+    expect(linesFromSnapshot(legacy, 2, null, overrides).reduce((s, l) => s + lineTotal(l), 0)).toBe(900000);
   });
 
   it("applies an active sale like the website: the sale on the core price as its own line", async () => {
@@ -183,8 +309,9 @@ describe.skipIf(!hasTestDb)("admin quote builder: configuring catalog products",
     const rev = await draft(q.id);
     const site = priceConfiguration((await loadConfigurableProduct({ id: seeded.product.id }))!, sel);
     expect(rev.totalCents).toBe(site.totalCents);
-    expect(rev.lineItems.map((l) => l.kind)).toEqual(["PRODUCT", "DISCOUNT"]);
-    expect(rev.lineItems[1]!.lineTotalCents).toBe(-site.savingsCents);
+    expect(rev.lineItems.map((l) => l.kind)).toEqual(["PRODUCT", "ADDON", "ADDON", "ADDON", "DISCOUNT"]);
+    expect(rev.lineItems[0]!.unitPriceCents).toBe(120000); // the regular base price; the sale is its own line
+    expect(rev.lineItems[4]!.lineTotalCents).toBe(-site.savingsCents);
   });
 
   it("carries the configuration through revisions, customer review, acceptance, order and invoice", async () => {
@@ -231,14 +358,20 @@ describe.skipIf(!hasTestDb)("admin quote builder: configuring catalog products",
       depositType: "PERCENTAGE",
       depositPercent: "50",
       taxCents: 0,
-      lines: [{ ...configuredLine(selection(), { quantity: 1 }), notes: "", unitPriceCents: 0 }],
+      showDiscounts: false,
+      showItemizedPricing: false,
+      lines: [{ ...configuredLine(selection(), { quantity: 1, overrides: { base: 99000 } }), notes: "", unitPriceCents: 0 }],
     };
     expect(await sales.saveQuoteRevisionAction(q.id, form({ payload: JSON.stringify(payload) }))).toMatchObject({ ok: true });
     const rev = await draft(q.id);
     expect(rev.lineItems[0]!.configGroup).toMatch(/^cfg_/);
-    // Malformed choices are rejected by validation.
-    const bad = { ...payload, lines: [{ ...payload.lines[0], configured: { selection: { options: { x: 5 } }, overrideTotalCents: null, changed: true } }] };
+    expect(rev.lineItems[0]).toMatchObject({ unitPriceCents: 99000, pricing: { key: "base", calculatedUnitCents: 120000 } });
+    expect([rev.showDiscounts, rev.showItemizedPricing]).toEqual([false, false]);
+    // Malformed choices and negative prices are rejected by validation.
+    const bad = { ...payload, lines: [{ ...payload.lines[0], configured: { selection: { options: { x: 5 } }, priceOverrides: {}, changed: true } }] };
     expect(await sales.saveQuoteRevisionAction(q.id, form({ payload: JSON.stringify(bad) }))).toMatchObject({ ok: false });
+    const negative = { ...payload, lines: [{ ...payload.lines[0], configured: { selection: selection(), priceOverrides: { base: -100 }, changed: true } }] };
+    expect(await sales.saveQuoteRevisionAction(q.id, form({ payload: JSON.stringify(negative) }))).toMatchObject({ ok: false });
   });
 
   it("existing quotes without configurations still save and price exactly as before", async () => {

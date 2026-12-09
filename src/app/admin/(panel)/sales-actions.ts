@@ -91,7 +91,8 @@ const configuredSchema = z.object({
     addOnOptions: z.record(idKey, z.record(idKey, idKey)).optional(),
     customDetails: z.record(idKey, z.string().max(2000)).optional(),
   }),
-  overrideTotalCents: z.number().int().min(0).max(MAX_UNIT_PRICE_CENTS).nullable(),
+  /** Quoted unit price per priced part ("base", "sale", "option:<id>", "addon:<id>"); the server applies them to its own calculation. */
+  priceOverrides: z.record(z.string().max(60), z.number().int().min(0, "Prices can't be negative.").max(MAX_UNIT_PRICE_CENTS, "That amount is out of range.")).default({}),
   changed: z.boolean(),
 });
 
@@ -131,6 +132,8 @@ const revisionSchema = z.object({
   depositPercent: z.string().trim().max(10).optional().nullable(),
   depositAmountCents: z.number().int().min(0).max(MAX_UNIT_PRICE_CENTS * 10).nullable().optional(),
   taxCents: z.number().int().min(0).max(MAX_UNIT_PRICE_CENTS).default(0),
+  showDiscounts: z.boolean().optional(),
+  showItemizedPricing: z.boolean().optional(),
   lines: z.array(lineSchema).max(MAX_LINES, `Up to ${MAX_LINES} lines.`),
 });
 

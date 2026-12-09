@@ -16,6 +16,7 @@ import { nextNumber } from "./numbers";
 import type { Actor } from "./orders";
 import { getInvoicingProvider } from "./stripe";
 import { computeTotals, lineTotal, normalizeUnitPrice, type LineKind } from "./totals";
+import { parseLinePricing } from "./configured-lines";
 import { newCustomerToken } from "./tokens";
 
 /*
@@ -40,6 +41,9 @@ export interface InvoiceLineInput {
   taxable?: boolean;
   /** Configured add-on details copied from the quote/order line (server-side only). */
   addOn?: unknown;
+  /** Configured product grouping and calculated prices, copied from the quote/order line (server-side only). */
+  configGroup?: string | null;
+  pricing?: unknown;
 }
 
 function totalsData(lines: InvoiceLineInput[], taxCents = 0) {
@@ -67,6 +71,8 @@ function lineRows(lines: InvoiceLineInput[]) {
       lineTotalCents: lineTotal({ kind: l.kind, quantity: l.quantity, unitPriceCents: unit }),
       taxable: l.taxable ?? true,
       addOn: (parseAddOnLine(l.addOn) ?? undefined) as Prisma.InputJsonValue | undefined,
+      configGroup: l.configGroup ?? null,
+      pricing: (parseLinePricing(l.pricing) ?? undefined) as Prisma.InputJsonValue | undefined,
     };
   });
 }
@@ -114,8 +120,8 @@ export async function createOrderInvoice(db: Db, orderId: string, actorId: strin
   if (live.length === 0) {
     const rev = order.acceptedRevision;
     const lines: InvoiceLineInput[] = rev
-      ? rev.lineItems.map((l) => ({ kind: l.kind as LineKind, description: l.description, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, taxable: l.taxable, addOn: l.addOn }))
-      : order.items.map((l) => ({ kind: l.kind as LineKind, description: l.description ?? l.productName, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, taxable: false, addOn: l.addOn }));
+      ? rev.lineItems.map((l) => ({ kind: l.kind as LineKind, description: l.description, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, taxable: l.taxable, addOn: l.addOn, configGroup: l.configGroup, pricing: l.pricing }))
+      : order.items.map((l) => ({ kind: l.kind as LineKind, description: l.description ?? l.productName, notes: l.notes, quantity: l.quantity, unitPriceCents: l.unitPriceCents, taxable: false, addOn: l.addOn, configGroup: l.configGroup, pricing: l.pricing }));
     const totals = totalsData(lines, rev?.taxCents ?? order.taxCents);
     if (totals.totalCents !== order.totalCents) logger.warn("Order invoice total differs from the order total", { orderId, invoice: totals.totalCents, order: order.totalCents });
     data = {

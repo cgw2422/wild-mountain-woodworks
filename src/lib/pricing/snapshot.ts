@@ -73,10 +73,13 @@ export interface ConfigurationSnapshot {
   selection?: ConfigurationSelection;
   /**
    * Admin quotes: the configured total per piece as calculated by the
-   * pricing engine, and the manual override that replaced it (null = none).
-   * Internal only — never shown to customers.
+   * pricing engine and the quoted unit price of each priced part that an
+   * admin changed (`priceOverrides`, keyed like LinePricing.key: "base",
+   * "sale", "option:<groupId>", "addon:<addOnId>"). `overrideTotalCents` is
+   * the older single per-piece override (read only). Internal only — never
+   * shown to customers.
    */
-  quotePricing?: { calculatedTotalCents: number | null; overrideTotalCents: number | null };
+  quotePricing?: { calculatedTotalCents: number | null; priceOverrides?: Record<string, number>; overrideTotalCents?: number | null };
 }
 
 export function buildConfigurationSnapshot(

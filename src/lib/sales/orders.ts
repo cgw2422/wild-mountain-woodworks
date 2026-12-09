@@ -70,6 +70,8 @@ export async function createOrderFromRevision(
           position: l.position,
           configuration: (l.configuration ?? {}) as Prisma.InputJsonValue,
           addOn: (l.addOn ?? undefined) as Prisma.InputJsonValue | undefined,
+          configGroup: l.configGroup,
+          pricing: (l.pricing ?? undefined) as Prisma.InputJsonValue | undefined,
           unitPriceCents: l.unitPriceCents,
           quantity: l.quantity,
           lineTotalCents: l.lineTotalCents,

@@ -3,22 +3,64 @@
 import { useMemo, useState } from "react";
 import type { ActionResult } from "@/lib/admin/types";
 import { formatCents, parseDollarsToCents } from "@/lib/money";
-import { computeTotals, parsePercentToBps, type DepositType } from "@/lib/sales/totals";
+import { computeTotals, lineTotal, parsePercentToBps, type DepositType } from "@/lib/sales/totals";
+import { priceComponents } from "@/lib/sales/configured-lines";
+import { presentLines, pricingSummary, type SourceLine } from "@/lib/sales/presentation";
 import { ActionForm, Dialog, SubmitButton } from "@/components/admin/forms";
 import { Card, adminButton } from "@/components/admin/ui";
+import { LinesTable, TotalsBlock } from "@/components/documents/parts";
 import { cn } from "@/lib/cn";
-import { LineItemsEditor, blankLine, lineIssues, linePriceCents, lineQuantity, previewLines, type EditableLine, type LineConfig } from "./LineItemsEditor";
+import { LineItemsEditor, blankLine, configLines, lineIssues, linePriceCents, lineQuantity, previewLines, withOverrides, type EditableLine, type LineConfig } from "./LineItemsEditor";
 import { ProductConfigurator, type ConfiguratorResult } from "./ProductConfigurator";
 import type { ConfigurationSelection } from "@/lib/pricing/types";
+import type { ConfigurationSnapshot } from "@/lib/pricing/snapshot";
 
 type Configuring = {
   /** The line being configured; null = adding a new configured product. */
   key: string | null;
   productId: string;
   name: string;
-  initial: { selection: ConfigurationSelection | null; quantity: number; overrideTotalCents: number | null };
+  initial: { selection: ConfigurationSelection | null; quantity: number };
   legacy: boolean;
 };
+
+/**
+ * Price changes that survive a reconfiguration: those of parts that are
+ * still there and still the same choice (a new wood or chair style starts
+ * at its calculated price).
+ */
+function carriedOverrides(before: LineConfig | null | undefined, after: ConfigurationSnapshot): Record<string, number> {
+  if (!before) return {};
+  const old = new Map(priceComponents(before.snapshot).map((c) => [c.key, c.description]));
+  const kept: Record<string, number> = {};
+  for (const c of priceComponents(after)) {
+    const o = before.priceOverrides[c.key];
+    if (o != null && old.get(c.key) === c.description) kept[c.key] = o;
+  }
+  return kept;
+}
+
+/** The editor's lines as the customer document will receive them (a configured product's lines share its key as group). */
+function previewSource(lines: EditableLine[]): SourceLine[] {
+  return lines.flatMap((l): SourceLine[] => {
+    if (l.config) {
+      return l.config.lines.map((x) => ({
+        kind: x.kind,
+        description: x.kind === "PRODUCT" ? l.description : x.description,
+        notes: x.notes,
+        quantity: x.quantity,
+        unitPriceCents: x.unitPriceCents,
+        lineTotalCents: lineTotal(x),
+        addOn: x.addOn ? { name: x.addOn.name, forProduct: x.addOn.parentProduct.name, choices: x.addOn.choices.map((c) => ({ label: c.label, value: c.value })) } : null,
+        configGroup: l.key,
+        pricing: x.pricing ?? null,
+      }));
+    }
+    const quantity = lineQuantity(l) || 0;
+    const unitPriceCents = linePriceCents(l) || 0;
+    return [{ kind: l.kind, description: l.description, notes: l.notes.trim() || null, quantity, unitPriceCents, lineTotalCents: lineTotal({ kind: l.kind, quantity, unitPriceCents }), addOn: null }];
+  });
+}
 
 export interface QuoteEditorValues {
   customerName: string;
@@ -35,6 +77,9 @@ export interface QuoteEditorValues {
   depositPercent: string;
   depositAmount: string;
   tax: string;
+  /** Customer-facing display settings (admins always see every price). */
+  showDiscounts: boolean;
+  showItemizedPricing: boolean;
   lines: EditableLine[];
 }
 
@@ -91,21 +136,20 @@ export function QuoteEditor({
       key: l.key,
       productId,
       name: l.description || products.find((p) => p.id === productId)?.name || "Product",
-      initial: l.config
-        ? { selection: l.config.selection, quantity: lineQuantity(l) || 1, overrideTotalCents: l.config.overrideTotalCents }
-        : { selection: l.legacySelection ?? null, quantity: lineQuantity(l) || 1, overrideTotalCents: null },
+      initial: { selection: l.config ? l.config.selection : (l.legacySelection ?? null), quantity: lineQuantity(l) || 1 },
       legacy: !l.config && Boolean(l.legacySelection),
     });
   }
 
   function applyConfiguration(c: Configuring, r: ConfiguratorResult) {
+    const priceOverrides = carriedOverrides(c.key == null ? null : v.lines.find((l) => l.key === c.key)?.config, r.snapshot);
     const config: LineConfig = {
       productId: c.productId,
       selection: r.selection,
-      overrideTotalCents: r.overrideTotalCents,
-      calculatedTotalCents: r.calculatedTotalCents,
+      snapshot: r.snapshot,
+      priceOverrides,
       changed: true,
-      lines: r.lines.map((x) => ({ kind: x.kind, description: x.description, notes: x.notes, quantity: x.quantity, unitPriceCents: x.unitPriceCents })),
+      lines: configLines(r.snapshot, r.quantity, priceOverrides),
     };
     if (c.key == null) {
       set("lines", [...v.lines, blankLine("PRODUCT", { description: c.name, productId: c.productId, quantity: String(r.quantity), price: "0", config })]);
@@ -117,6 +161,9 @@ export function QuoteEditor({
     }
     setConfiguring(null);
   }
+
+  const anyOverrides = v.lines.some((l) => l.config && Object.keys(l.config.priceOverrides).length > 0);
+  const summary = useMemo(() => pricingSummary(v.lines.flatMap(previewLines)), [v.lines]);
 
   const preview = useMemo(() => {
     const lines = v.lines.flatMap(previewLines);
@@ -141,6 +188,8 @@ export function QuoteEditor({
     depositPercent: v.depositPercent,
     depositAmountCents: v.depositType === "FIXED_AMOUNT" ? parseDollarsToCents(v.depositAmount) : null,
     taxCents: taxEnabled ? (parseDollarsToCents(v.tax) ?? 0) : 0,
+    showDiscounts: v.showDiscounts,
+    showItemizedPricing: v.showItemizedPricing,
     lines: v.lines.map((l) => ({
       sourceId: l.sourceId,
       kind: l.kind,
@@ -151,7 +200,7 @@ export function QuoteEditor({
       taxable: l.taxable,
       productId: l.config?.productId ?? l.productId,
       // Configured products send their choices only; the server prices them with the catalog engine.
-      configured: l.config ? { selection: l.config.selection, overrideTotalCents: l.config.overrideTotalCents, changed: l.config.changed } : null,
+      configured: l.config ? { selection: l.config.selection, priceOverrides: l.config.priceOverrides, changed: l.config.changed } : null,
     })),
   });
   const money = (c: number) => (c < 0 ? `−${formatCents(-c, { showZeroCents: true })}` : formatCents(c, { showZeroCents: true }));
@@ -160,7 +209,15 @@ export function QuoteEditor({
     <ActionForm action={action} className="space-y-6" successMessage="Draft saved.">
       <input type="hidden" name="payload" value={payload} />
 
-      <Card title="Line items" description="Add catalog products with “Configure product” — options, add-ons and prices come from the catalog exactly as on the website (with an optional price override). Delivery, installation, discounts and fees are lines too.">
+      <Card
+        title="Line items"
+        description="Add catalog products with “Configure product” — options, add-ons and prices come from the catalog exactly as on the website. Every part's price can then be adjusted on its own (the calculated price stays for reference). Delivery, installation, discounts and fees are lines too."
+        actions={
+          <button type="button" className={adminButton.secondary} disabled={!anyOverrides} onClick={() => set("lines", v.lines.map((l) => withOverrides(l, {})))}>
+            Reset all prices
+          </button>
+        }
+      >
         <LineItemsEditor lines={v.lines} onChange={(lines) => set("lines", lines)} showTaxable={taxEnabled} issues={issues} onConfigure={openConfigurator} />
         <div className="mt-4 flex flex-wrap items-end gap-2">
           <button type="button" className={adminButton.secondary} onClick={() => set("lines", [...v.lines, blankLine("CUSTOM")])}>
@@ -194,7 +251,7 @@ export function QuoteEditor({
               onClick={() => {
                 const p = products.find((x) => x.id === addProduct);
                 if (!p) return;
-                setConfiguring({ key: null, productId: p.id, name: p.name, initial: { selection: null, quantity: 1, overrideTotalCents: null }, legacy: false });
+                setConfiguring({ key: null, productId: p.id, name: p.name, initial: { selection: null, quantity: 1 }, legacy: false });
                 setAddProduct("");
               }}
             >
@@ -203,7 +260,41 @@ export function QuoteEditor({
           </div>
         </div>
 
-        <dl className="ml-auto mt-6 max-w-sm space-y-1.5 text-sm" aria-live="polite">
+        <div className="mt-6 grid gap-6 md:grid-cols-2">
+        <div className="rounded-md border border-neutral-200 bg-neutral-50 p-3 text-sm">
+          <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Pricing summary — internal</p>
+          <dl className="mt-2 space-y-1" aria-live="polite">
+            <div className="flex justify-between gap-3">
+              <dt className="text-neutral-600">Calculated price</dt>
+              <dd className="tabular-nums">{money(summary.calculatedCents)}</dd>
+            </div>
+            {summary.saleSavingsCents ? (
+              <div className="flex justify-between gap-3">
+                <dt className="text-neutral-600">Automatic sale savings</dt>
+                <dd className="tabular-nums text-emerald-700">{money(-summary.saleSavingsCents)}</dd>
+              </div>
+            ) : null}
+            {summary.manualDiscountCents ? (
+              <div className="flex justify-between gap-3">
+                <dt className="text-neutral-600">{summary.manualDiscountCents > 0 ? "Manual discounts" : "Manual increases"}</dt>
+                <dd className={cn("tabular-nums", summary.manualDiscountCents > 0 ? "text-emerald-700" : "text-amber-800")}>{money(-summary.manualDiscountCents)}</dd>
+              </div>
+            ) : null}
+            <div className="flex justify-between gap-3 border-t border-neutral-200 pt-1 font-semibold">
+              <dt>Quoted price</dt>
+              <dd className="tabular-nums">{money(summary.quotedCents)}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-neutral-600">Total savings</dt>
+              <dd className="tabular-nums">
+                {money(summary.totalSavingsCents)}
+                {summary.calculatedCents > 0 ? <span className="ml-1 text-xs text-neutral-500">({summary.savingsPercent}%)</span> : null}
+              </dd>
+            </div>
+          </dl>
+          <p className="mt-2 text-xs text-neutral-500">Items only (delivery, installation and fees aren&apos;t included). Customers see these figures only as the settings below allow.</p>
+        </div>
+        <dl className="w-full max-w-sm space-y-1.5 justify-self-end text-sm" aria-live="polite">
           {[
             ["Subtotal", preview.subtotalCents],
             ["Discounts", -preview.discountCents],
@@ -229,7 +320,28 @@ export function QuoteEditor({
             <dd className="tabular-nums">{money(preview.balanceCents)}</dd>
           </div>
         </dl>
+        </div>
         {preview.totalCents < 0 ? <p className="mt-2 text-right text-sm font-medium text-red-600">Discounts are larger than the total.</p> : null}
+      </Card>
+
+      <Card title="What the customer sees" description="How prices appear on the customer's quote page, its printed / PDF copy, and the order and invoice that follow. You always see every price here.">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:gap-6">
+          <label className="flex min-h-11 items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5 h-4 w-4" checked={v.showDiscounts} onChange={(e) => set("showDiscounts", e.target.checked)} />
+            <span>
+              <span className="font-medium text-neutral-900">Show original prices and discounts</span>
+              <span className="block text-xs text-neutral-500">Original prices struck through, the adjusted prices and the total savings. Off: final prices only, with no mention of discounts or savings.</span>
+            </span>
+          </label>
+          <label className="flex min-h-11 items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-0.5 h-4 w-4" checked={v.showItemizedPricing} onChange={(e) => set("showItemizedPricing", e.target.checked)} />
+            <span>
+              <span className="font-medium text-neutral-900">Show itemized pricing</span>
+              <span className="block text-xs text-neutral-500">Each part&apos;s price. Off: each configured product shows its full configuration and one package price.</span>
+            </span>
+          </label>
+        </div>
+        <CustomerPreview lines={v.lines} totals={preview} showDiscounts={v.showDiscounts} showItemizedPricing={v.showItemizedPricing} depositLabel={v.depositType === "NONE" ? null : "Deposit"} />
       </Card>
 
       <Dialog open={configuring != null} onClose={() => setConfiguring(null)} title={configuring ? `Configure — ${configuring.name}` : "Configure product"} size="xl">
@@ -320,5 +432,31 @@ export function QuoteEditor({
         <SubmitButton>Save draft</SubmitButton>
       </div>
     </ActionForm>
+  );
+}
+
+/** Live preview of the customer's quote (lines and totals) with the same presentation the customer page uses. */
+function CustomerPreview({
+  lines,
+  totals,
+  showDiscounts,
+  showItemizedPricing,
+  depositLabel,
+}: {
+  lines: EditableLine[];
+  totals: ReturnType<typeof computeTotals>;
+  showDiscounts: boolean;
+  showItemizedPricing: boolean;
+  depositLabel: string | null;
+}) {
+  const shown = useMemo(() => presentLines(previewSource(lines), totals, { showDiscounts, showItemizedPricing }), [lines, totals, showDiscounts, showItemizedPricing]);
+  return (
+    <div className="mt-5 overflow-hidden rounded-md border border-neutral-300">
+      <p className="border-b border-neutral-200 bg-neutral-100 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-neutral-600">Customer preview (unsaved changes included)</p>
+      <div className="bg-paper p-4 font-sans text-charcoal sm:p-6" data-testid="customer-preview">
+        {shown.lines.length ? <LinesTable lines={shown.lines} /> : <p className="text-sm text-muted">No lines yet.</p>}
+        <TotalsBlock totals={shown.totals} extra={depositLabel && totals.depositCents > 0 ? [{ label: depositLabel, cents: totals.depositCents }, { label: "Balance", cents: totals.balanceCents }] : []} />
+      </div>
+    </div>
   );
 }

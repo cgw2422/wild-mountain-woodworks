@@ -3,13 +3,21 @@ import { formatCents } from "@/lib/money";
 import { addOnChoicesText, parseAddOnLine } from "@/lib/pricing/snapshot";
 import { table } from "@/components/admin/ui";
 import { cn } from "@/lib/cn";
+import { parseLinePricing } from "@/lib/sales/configured-lines";
+import { pricingSummary } from "@/lib/sales/presentation";
 import { Money } from "./Money";
 
-type Line = { id?: string; kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; lineTotalCents: number; addOn?: unknown };
+type Line = { id?: string; kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; lineTotalCents: number; addOn?: unknown; pricing?: unknown };
 type Totals = { subtotalCents: number; discountCents: number; deliveryCents: number; otherChargesCents: number; taxCents: number; totalCents: number; depositCents?: number; balanceCents?: number };
 
-/** Read-only line table + totals (sent revisions, invoices, accepted snapshots). */
+/**
+ * Read-only line table + totals (sent revisions, invoices, accepted
+ * snapshots). Admins always see the internal pricing: each adjusted line's
+ * calculated price and the sale / manual savings, whatever the customer sees.
+ */
 export function RevisionLines({ lines, totals, extra = [] }: { lines: Line[]; totals: Totals; extra?: Array<{ label: string; cents: number }> }) {
+  const summary = pricingSummary(lines.map((l) => ({ kind: l.kind as LineKind, quantity: l.quantity, unitPriceCents: l.unitPriceCents, pricing: l.pricing })));
+  const priced = lines.some((l) => parseLinePricing(l.pricing));
   const rows: Array<[string, number, boolean?]> = [
     ["Subtotal", totals.subtotalCents],
     ...(totals.discountCents ? [["Discounts", -totals.discountCents] as [string, number]] : []),
@@ -41,6 +49,7 @@ export function RevisionLines({ lines, totals, extra = [] }: { lines: Line[]; to
                 <td className={cn(table.td, "text-right tabular-nums")}>{l.quantity}</td>
                 <td className={cn(table.td, "text-right")}>
                   <Money cents={l.unitPriceCents} />
+                  <CalculatedNote line={l} />
                 </td>
                 <td className={cn(table.td, "text-right")}>
                   <Money cents={l.lineTotalCents} />
@@ -60,8 +69,23 @@ export function RevisionLines({ lines, totals, extra = [] }: { lines: Line[]; to
           </div>
         ))}
       </dl>
+      {priced && (summary.saleSavingsCents || summary.manualDiscountCents) ? (
+        <p className="ml-auto mt-2 max-w-xs text-right text-xs text-neutral-600">
+          Internal: calculated {formatCents(summary.calculatedCents, { showZeroCents: true })}
+          {summary.saleSavingsCents ? ` · sale −${formatCents(summary.saleSavingsCents, { showZeroCents: true })}` : ""}
+          {summary.manualDiscountCents ? ` · manual ${summary.manualDiscountCents > 0 ? "−" : "+"}${formatCents(Math.abs(summary.manualDiscountCents), { showZeroCents: true })}` : ""} · savings {summary.savingsPercent}%
+        </p>
+      ) : null}
     </>
   );
+}
+
+/** "calc. $192.50" under a line whose quoted price differs from the pricing engine's (admin only). */
+function CalculatedNote({ line: l }: { line: Line }) {
+  const p = parseLinePricing(l.pricing);
+  const unit = l.kind === "DISCOUNT" ? -Math.abs(l.unitPriceCents) : l.unitPriceCents;
+  if (!p || p.calculatedUnitCents === unit) return null;
+  return <span className="block text-xs text-amber-800">calc. {formatCents(Math.abs(p.calculatedUnitCents), { showZeroCents: true })}</span>;
 }
 
 /** Description cell: a configured add-on shows as "Add-on of <product>" with its choices, grouped under that product. */

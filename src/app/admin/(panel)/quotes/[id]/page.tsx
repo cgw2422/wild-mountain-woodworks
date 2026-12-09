@@ -6,6 +6,7 @@ import { prisma } from "@/lib/db";
 import { requirePermission } from "@/lib/auth/session";
 import { can } from "@/lib/auth/permissions";
 import { parseSnapshot, selectionFromSnapshot } from "@/lib/pricing/snapshot";
+import { parseLinePricing, savedPriceOverrides } from "@/lib/sales/configured-lines";
 import type { EditableLine } from "@/components/admin/sales/LineItemsEditor";
 import { centsToDollarInput } from "@/lib/money";
 import { getSettings } from "@/lib/settings";
@@ -224,6 +225,8 @@ export default async function QuoteDetailPage({ params }: Props) {
                 depositPercent: current.depositPercentBps != null ? formatBps(current.depositPercentBps).replace("%", "") : "50",
                 depositAmount: centsToDollarInput(current.depositAmountCents),
                 tax: centsToDollarInput(current.taxCents || null),
+                showDiscounts: current.showDiscounts,
+                showItemizedPricing: current.showItemizedPricing,
                 lines: editorLines(current.lineItems),
               }}
             />
@@ -238,6 +241,7 @@ export default async function QuoteDetailPage({ params }: Props) {
                 items={[
                   { label: "Deposit", value: current.depositType === "PERCENTAGE" && current.depositPercentBps != null ? `${formatBps(current.depositPercentBps)}` : current.depositType === "FIXED_AMOUNT" ? "Fixed amount" : "None" },
                   { label: "Valid through", value: current.expiresAt ? formatDate(lastDay(current.expiresAt)) : null },
+                  { label: "Customer sees", value: `${current.showItemizedPricing ? "Itemized prices" : "Package prices"} · ${current.showDiscounts ? "original prices and savings" : "final prices only"}` },
                   { label: "Lead time", value: current.leadTime },
                   { label: "Estimated completion", value: current.estimatedCompletion },
                   { label: "Delivery", value: current.deliveryDetails },
@@ -473,7 +477,7 @@ export default async function QuoteDetailPage({ params }: Props) {
 }
 
 /** "Add-on of The Ridge Dining Table — Style: X Back · Wood Species: Oak" */
-type LineRow = { id: string; position: number; kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; taxable: boolean; productId: string | null; addOn: unknown; configuration: unknown; configGroup: string | null };
+type LineRow = { id: string; position: number; kind: string; description: string; notes: string | null; quantity: number; unitPriceCents: number; taxable: boolean; productId: string | null; addOn: unknown; configuration: unknown; configGroup: string | null; pricing: unknown };
 
 /**
  * Editor lines for the draft: the lines of one configured product (piece,
@@ -506,10 +510,10 @@ function editorLines(items: LineRow[]): EditableLine[] {
           config: {
             productId: head.productId!,
             selection: selectionFromSnapshot(snap),
-            overrideTotalCents: snap.quotePricing?.overrideTotalCents ?? null,
-            calculatedTotalCents: snap.quotePricing?.calculatedTotalCents ?? snap.totalCents,
+            snapshot: snap,
+            priceOverrides: savedPriceOverrides(snap),
             changed: false,
-            lines: group.map((x) => ({ kind: x.kind as LineKind, description: x.description, notes: x.notes, quantity: x.quantity, unitPriceCents: x.unitPriceCents })),
+            lines: group.map((x) => ({ kind: x.kind as LineKind, description: x.description, notes: x.notes, quantity: x.quantity, unitPriceCents: x.unitPriceCents, addOn: parseAddOnLine(x.addOn), pricing: parseLinePricing(x.pricing) })),
           },
         });
         continue;

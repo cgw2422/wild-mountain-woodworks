@@ -1,11 +1,13 @@
 "use client";
 
-import { useId } from "react";
+import { useId, useState } from "react";
 import { cn } from "@/lib/cn";
-import { formatCents, parseDollarsToCents } from "@/lib/money";
-import { LINE_KINDS, LINE_KIND_LABELS, lineTotal, type LineKind } from "@/lib/sales/totals";
+import { centsToDollarInput, formatCents, parseDollarsToCents } from "@/lib/money";
+import { LINE_KINDS, LINE_KIND_LABELS, MAX_UNIT_PRICE_CENTS, lineTotal, type LineKind } from "@/lib/sales/totals";
+import { linesFromSnapshot, priceComponents, quotedUnitCents, type LinePricing, type PriceComponent } from "@/lib/sales/configured-lines";
 import { adminButton } from "@/components/admin/ui";
 import type { ConfigurationSelection } from "@/lib/pricing/types";
+import type { AddOnLineDetails, ConfigurationSnapshot } from "@/lib/pricing/snapshot";
 
 export interface EditableLine {
   key: string;
@@ -29,20 +31,43 @@ export interface EditableLine {
   legacySelection?: ConfigurationSelection | null;
 }
 
+export interface ConfigLine {
+  kind: LineKind;
+  description: string;
+  notes: string | null;
+  quantity: number;
+  unitPriceCents: number;
+  addOn?: AddOnLineDetails | null;
+  pricing?: LinePricing | null;
+}
+
 export interface LineConfig {
   productId: string;
   selection: ConfigurationSelection;
-  overrideTotalCents: number | null;
-  /** Per piece, from the pricing engine. */
-  calculatedTotalCents: number | null;
-  /** True once edited in this session — the server re-prices it on save. */
+  /** The priced configuration: every part's calculated price (from the server's engine). */
+  snapshot: ConfigurationSnapshot;
+  /** Quoted unit price of each part an admin changed (LinePricing.key → cents; discounts as a positive amount). */
+  priceOverrides: Record<string, number>;
+  /** True once reconfigured in this session — the server re-prices it with the catalog on save. */
   changed: boolean;
-  lines: Array<{ kind: LineKind; description: string; notes: string | null; quantity: number; unitPriceCents: number }>;
+  /** The lines it produces: as saved until something changes, then rebuilt with the same function the server uses. */
+  lines: ConfigLine[];
+}
+
+/** A configured product's lines for its pieces and price overrides (same function the server saves with). */
+export function configLines(snapshot: ConfigurationSnapshot, pieces: number, priceOverrides: Record<string, number>): ConfigLine[] {
+  return linesFromSnapshot(snapshot, pieces, null, priceOverrides).map((x) => ({ kind: x.kind, description: x.description, notes: x.notes, quantity: x.quantity, unitPriceCents: x.unitPriceCents, addOn: x.addOn ?? null, pricing: x.pricing ?? null }));
+}
+
+/** The same configured product with new price overrides (lines rebuilt). */
+export function withOverrides(l: EditableLine, priceOverrides: Record<string, number>): EditableLine {
+  if (!l.config) return l;
+  return { ...l, config: { ...l.config, priceOverrides, lines: configLines(l.config.snapshot, lineQuantity(l) || 1, priceOverrides) } };
 }
 
 /** The priced lines a row contributes to the totals preview (a configured product expands to its lines). */
-export function previewLines(l: EditableLine): Array<{ kind: LineKind; quantity: number; unitPriceCents: number }> {
-  if (l.config) return l.config.lines.map((x) => ({ kind: x.kind, quantity: x.quantity, unitPriceCents: x.unitPriceCents }));
+export function previewLines(l: EditableLine): Array<{ kind: LineKind; quantity: number; unitPriceCents: number; pricing?: LinePricing | null }> {
+  if (l.config) return l.config.lines.map((x) => ({ kind: x.kind, quantity: x.quantity, unitPriceCents: x.unitPriceCents, pricing: x.pricing ?? null }));
   return [{ kind: l.kind, quantity: lineQuantity(l) || 0, unitPriceCents: linePriceCents(l) || 0 }];
 }
 
@@ -261,9 +286,10 @@ function LineRow({
 const money = (c: number) => (c < 0 ? `−${formatCents(-c, { showZeroCents: true })}` : formatCents(c, { showZeroCents: true }));
 
 /**
- * A configured catalog product: the piece with its choices, and the lines it
- * produces (sale discount, add-ons) nested underneath. Prices come from the
- * shared engine; change them with "Edit configuration" (incl. an override).
+ * A configured catalog product: the piece with its choices, then every
+ * priced part (base price, options, sale, chairs, add-ons) with its
+ * calculated price and an editable quoted unit price. "Edit configuration"
+ * changes the choices; the server re-prices and applies the overrides.
  */
 function ConfiguredRow({
   line: l,
@@ -290,16 +316,25 @@ function ConfiguredRow({
 }) {
   const id = useId();
   const c = l.config!;
-  const [piece, ...rest] = c.lines;
+  const pieces = lineQuantity(l) || 1;
+  const components = priceComponents(c.snapshot);
   const total = c.lines.reduce((sum, x) => sum + lineTotal(x), 0);
-  const choices = (piece?.notes ?? "").split("\n").filter(Boolean);
+  const calculated = components.reduce((sum, x) => sum + x.calculatedUnitCents * x.perPiece * pieces, 0);
+  const overridden = Object.keys(c.priceOverrides).length > 0;
+  const choices = (components[0]?.notes ?? "").split("\n").filter(Boolean);
+  const setOverride = (key: string, cents: number | null) => {
+    const next = { ...c.priceOverrides };
+    if (cents == null) delete next[key];
+    else next[key] = cents;
+    onPatch(withOverrides(l, next));
+  };
   const input = "block w-full rounded border border-neutral-300 bg-white px-3 text-sm focus:border-neutral-900 focus:outline-none focus:ring-1 focus:ring-neutral-900 disabled:bg-neutral-50";
   return (
     <fieldset className={cn("rounded-md border bg-white p-3 sm:p-4", issue ? "border-red-400" : "border-neutral-300")} aria-describedby={issue ? `${id}-issue` : undefined}>
       <legend className="sr-only">Line {index + 1} — configured product</legend>
       <div className="flex flex-wrap items-center gap-2">
         <span className="rounded bg-neutral-900 px-2 py-0.5 text-[0.7rem] font-semibold uppercase tracking-wide text-white">Configured product</span>
-        {c.overrideTotalCents != null ? <span className="rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">Price override</span> : null}
+        {overridden ? <span className="rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">Prices adjusted</span> : null}
         {c.changed ? <span className="text-xs text-neutral-500">Priced with today&apos;s catalog when you save</span> : null}
       </div>
       <div className="mt-3">
@@ -325,38 +360,46 @@ function ConfiguredRow({
           })}
         </dl>
       ) : null}
-      <ul className="mt-3 space-y-1 border-t border-neutral-100 pt-2 text-sm">
-        {piece ? (
-          <li className="flex justify-between gap-3">
-            <span className="text-neutral-700">
-              {l.description || piece.description}
-              {piece.quantity > 1 ? ` × ${piece.quantity}` : ""}
-            </span>
-            <span className="tabular-nums">{money(lineTotal(piece))}</span>
-          </li>
-        ) : null}
-        {rest.map((x, i) => (
-          <li key={i} className="flex justify-between gap-3 pl-4">
-            <span className="min-w-0 text-neutral-600">
-              {x.kind === "ADDON" ? "Add-on · " : ""}
-              {x.description}
-              {x.quantity > 1 ? ` × ${x.quantity}` : ""}
-              {x.kind === "ADDON" && x.notes ? <span className="block text-xs text-neutral-500">{x.notes.split("\n").join(" · ")}</span> : null}
-            </span>
-            <span className={cn("shrink-0 tabular-nums", x.kind === "DISCOUNT" && "text-emerald-700")}>{money(lineTotal(x))}</span>
-          </li>
-        ))}
-      </ul>
+
+      {/* Sized by the editor column, not the window: columns only where they fit. */}
+      <div className="@container mt-3 border-t border-neutral-100 pt-2">
+        <p className="px-1 text-[0.7rem] font-semibold uppercase tracking-wide text-neutral-500 @2xl:hidden">Pricing breakdown — quoted price each</p>
+        <div className="hidden grid-cols-[minmax(0,1fr)_3rem_6.5rem_8rem_7rem_4rem] gap-2 px-1 text-[0.7rem] font-semibold uppercase tracking-wide text-neutral-500 @2xl:grid">
+          <span>Pricing breakdown</span>
+          <span className="text-right">Qty</span>
+          <span className="text-right">Calculated</span>
+          <span>Quoted each</span>
+          <span className="text-right">Total</span>
+          <span />
+        </div>
+        <ul className="divide-y divide-neutral-100">
+          {components.map((x) => (
+            <ComponentRow
+              key={x.key}
+              idBase={`${id}-${x.key}`}
+              component={x}
+              pieces={pieces}
+              override={c.priceOverrides[x.key] ?? null}
+              disabled={disabled}
+              onChange={(cents) => setOverride(x.key, cents)}
+            />
+          ))}
+        </ul>
+      </div>
+
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm">
           <span className="text-neutral-500">Configured total </span>
           <span className="font-semibold tabular-nums">{money(total)}</span>
-          {c.overrideTotalCents != null && c.calculatedTotalCents != null ? (
-            <span className="ml-2 text-xs text-neutral-500">(calculated {money(c.calculatedTotalCents)} each, quoted {money(c.overrideTotalCents)} each)</span>
-          ) : null}
+          {total !== calculated ? <span className="ml-2 text-xs text-neutral-500">(calculated {money(calculated)})</span> : null}
         </p>
         {!disabled ? (
           <div className="flex flex-wrap items-center justify-end gap-1">
+            {overridden ? (
+              <button type="button" className={cn(adminButton.ghost, "h-11 px-2")} onClick={() => onPatch(withOverrides(l, {}))}>
+                Reset prices
+              </button>
+            ) : null}
             {onConfigure ? (
               <button type="button" className={cn(adminButton.secondary, "h-11")} onClick={onConfigure}>
                 Edit configuration
@@ -383,5 +426,104 @@ function ConfiguredRow({
         </p>
       ) : null}
     </fieldset>
+  );
+}
+
+/**
+ * One priced part: calculated unit price, editable quoted unit price
+ * (lower, higher or $0; a discount as a positive amount), the extended
+ * total for its quantity and a reset back to the calculated price.
+ */
+function ComponentRow({
+  idBase,
+  component: x,
+  pieces,
+  override,
+  disabled,
+  onChange,
+}: {
+  idBase: string;
+  component: PriceComponent;
+  pieces: number;
+  override: number | null;
+  disabled?: boolean;
+  onChange: (cents: number | null) => void;
+}) {
+  const discount = x.kind === "DISCOUNT";
+  const unit = quotedUnitCents(x, override == null ? {} : { [x.key]: override });
+  const qty = x.perPiece * pieces;
+  const committed = centsToDollarInput(Math.abs(unit));
+  const [draft, setDraft] = useState<string | null>(null);
+  const text = draft ?? committed;
+  const parsed = parseDollarsToCents(text);
+  const invalid = draft != null && (parsed == null || Number.isNaN(parsed) || parsed < 0 || parsed > MAX_UNIT_PRICE_CENTS);
+  const isOverride = override != null;
+  const silent = x.lineOnlyWhenPriced && x.calculatedUnitCents === 0 && unit === 0;
+  return (
+    <li className={cn("grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-1 py-2 @2xl:grid-cols-[minmax(0,1fr)_3rem_6.5rem_8rem_7rem_4rem]", silent && "text-neutral-500")}>
+      <span className="col-span-2 min-w-0 text-sm @2xl:col-span-1">
+        <span className={cn(x.key === "base" ? "font-medium text-neutral-900" : "text-neutral-700")}>{x.key === "base" ? "Base price" : x.description}</span>
+        {x.sale ? <span className="ml-1 text-xs text-neutral-500">(automatic sale)</span> : null}
+        {x.addOn ? <span className="block text-xs text-neutral-500">{x.addOn.choices.map((ch) => ch.value).join(" · ")}</span> : null}
+        {silent ? <span className="block text-xs">No charge — enter a price to add it as its own line.</span> : null}
+      </span>
+      <span className="text-xs text-neutral-500 tabular-nums @2xl:text-right @2xl:text-sm @2xl:text-neutral-700">
+        <span className="@2xl:hidden">Qty </span>
+        {qty}
+      </span>
+      <span className="text-right text-xs text-neutral-500 tabular-nums @2xl:text-sm">
+        <span className="@2xl:hidden">Calculated </span>
+        {money(x.calculatedUnitCents)}
+      </span>
+      <div className="col-span-2 @2xl:col-span-1">
+        <label htmlFor={`${idBase}-price`} className="sr-only">
+          Quoted price each — {x.key === "base" ? "base price" : x.description}
+        </label>
+        <div className="relative">
+          <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-neutral-500">{discount ? "−$" : "$"}</span>
+          <input
+            id={`${idBase}-price`}
+            inputMode="decimal"
+            value={text}
+            disabled={disabled}
+            aria-invalid={invalid || undefined}
+            onChange={(e) => {
+              const v = e.target.value;
+              setDraft(v);
+              const cents = parseDollarsToCents(v);
+              if (cents == null || Number.isNaN(cents) || cents < 0 || cents > MAX_UNIT_PRICE_CENTS) return;
+              // Back at the calculated price = no override.
+              onChange(cents === Math.abs(x.calculatedUnitCents) ? null : cents);
+            }}
+            onBlur={() => setDraft(null)}
+            className={cn(
+              "block h-10 w-full rounded border bg-white pr-2 text-sm tabular-nums focus:border-neutral-900 focus:outline-none focus:ring-1 focus:ring-neutral-900 disabled:bg-neutral-50",
+              discount ? "pl-8" : "pl-7",
+              invalid ? "border-red-500" : isOverride ? "border-amber-400 bg-amber-50" : "border-neutral-300",
+            )}
+          />
+        </div>
+        {invalid ? <p className="mt-0.5 text-xs text-red-600">Enter a price like 150 or 1,250.00.</p> : null}
+      </div>
+      <span className={cn("text-right text-sm font-medium tabular-nums", discount && "text-emerald-700")}>
+        <span className="mr-1 text-xs font-normal text-neutral-500 @2xl:hidden">Total</span>
+        {money(qty * unit)}
+      </span>
+      <span className="text-right">
+        {isOverride && !disabled ? (
+          <button
+            type="button"
+            className={cn(adminButton.ghost, "h-9 px-2 text-xs")}
+            onClick={() => {
+              setDraft(null);
+              onChange(null);
+            }}
+            aria-label={`Reset ${x.key === "base" ? "base price" : x.description} to ${money(Math.abs(x.calculatedUnitCents))}`}
+          >
+            Reset
+          </button>
+        ) : null}
+      </span>
+    </li>
   );
 }

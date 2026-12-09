@@ -2,9 +2,10 @@
 
 import { useEffect, useId, useMemo, useState } from "react";
 import { cn } from "@/lib/cn";
-import { centsToDollarInput, formatCents, formatModifier, parseDollarsToCents } from "@/lib/money";
+import { formatCents, formatModifier } from "@/lib/money";
 import { addOnFieldKey, applyConditionalPrices, defaultAddOnChoices, defaultSelection, priceConfiguration } from "@/lib/pricing/engine";
 import type { ConfigAddOn, ConfigOptionGroup, ConfigOptionValue, ConfigurableProduct, ConfigurationSelection } from "@/lib/pricing/types";
+import type { ConfigurationSnapshot } from "@/lib/pricing/snapshot";
 import { configuredProductLines, type DraftLine } from "@/lib/sales/configured-lines";
 import { lineTotal } from "@/lib/sales/totals";
 import { adminButton } from "@/components/admin/ui";
@@ -13,9 +14,10 @@ import { quoteProductConfigAction } from "@/app/admin/(panel)/sales-actions";
 export interface ConfiguratorResult {
   selection: ConfigurationSelection;
   quantity: number;
-  overrideTotalCents: number | null;
+  /** The priced configuration (prices of every part, as the server will calculate them). */
+  snapshot: ConfigurationSnapshot;
   calculatedTotalCents: number | null;
-  /** The quote lines this configuration produces (same function the server uses). */
+  /** The quote lines this configuration produces at calculated prices (same function the server uses). */
   lines: DraftLine[];
 }
 
@@ -38,7 +40,7 @@ export function ProductConfigurator({
   onCancel,
 }: {
   productId: string;
-  initial?: { selection: ConfigurationSelection | null; quantity: number; overrideTotalCents: number | null };
+  initial?: { selection: ConfigurationSelection | null; quantity: number };
   /** Configuring an older product line whose add-on/discount lines are separate. */
   replacingLegacy?: boolean;
   onApply: (r: ConfiguratorResult) => void;
@@ -68,7 +70,7 @@ function ConfiguratorBody({
   onCancel,
 }: {
   product: ConfigurableProduct;
-  initial?: { selection: ConfigurationSelection | null; quantity: number; overrideTotalCents: number | null };
+  initial?: { selection: ConfigurationSelection | null; quantity: number };
   replacingLegacy?: boolean;
   onApply: (r: ConfiguratorResult) => void;
   onCancel: () => void;
@@ -76,20 +78,13 @@ function ConfiguratorBody({
   const id = useId();
   const [selection, setSelection] = useState<ConfigurationSelection>(() => withDefaults(product, initial?.selection ?? null));
   const [quantity, setQuantity] = useState(String(initial?.quantity ?? 1));
-  const [overrideOn, setOverrideOn] = useState(initial?.overrideTotalCents != null);
-  const [overrideText, setOverrideText] = useState(initial?.overrideTotalCents != null ? centsToDollarInput(initial.overrideTotalCents) : "");
   const [showErrors, setShowErrors] = useState(false);
 
   const shown = useMemo(() => applyConditionalPrices(product, selection), [product, selection]);
   const pricing = useMemo(() => priceConfiguration(product, selection), [product, selection]);
   const qty = Number(quantity);
   const qtyValid = Number.isInteger(qty) && qty >= 1 && qty <= 999;
-  const overrideCents = overrideOn ? parseDollarsToCents(overrideText) : null;
-  const overrideInvalid = overrideOn && (overrideCents == null || Number.isNaN(overrideCents) || overrideCents < 0);
-  const result = useMemo(
-    () => (qtyValid && !overrideInvalid ? configuredProductLines(product, selection, { quantity: qty, overrideTotalCents: overrideOn ? overrideCents : null, configGroup: "preview" }) : null),
-    [product, selection, qty, qtyValid, overrideOn, overrideCents, overrideInvalid],
-  );
+  const result = useMemo(() => (qtyValid ? configuredProductLines(product, selection, { quantity: qty, configGroup: "preview" }) : null), [product, selection, qty, qtyValid]);
   const errors = showErrors ? pricing.errors : {};
 
   const update = (fn: (s: ConfigurationSelection) => ConfigurationSelection) => setSelection((s) => fn(s));
@@ -124,7 +119,7 @@ function ConfiguratorBody({
   function apply() {
     setShowErrors(true);
     if (!result?.ok) return;
-    onApply({ selection, quantity: qty, overrideTotalCents: overrideOn ? overrideCents : null, calculatedTotalCents: result.calculatedTotalCents, lines: result.lines });
+    onApply({ selection, quantity: qty, snapshot: result.snapshot, calculatedTotalCents: result.calculatedTotalCents, lines: result.lines });
   }
 
   const configurableAddOns = shown.addOns.filter((a) => a.optionGroups.length);
@@ -265,28 +260,13 @@ function ConfiguratorBody({
           <input id={`${id}-pieces`} inputMode="numeric" value={quantity} onChange={(e) => setQuantity(e.target.value.replace(/\D/g, "").slice(0, 3))} aria-invalid={!qtyValid || undefined} className={cn(control, "mt-1 h-10 w-24 tabular-nums")} />
         </label>
 
-        <div className="rounded-md border border-neutral-200 p-3">
-          <label className="flex items-center gap-2 text-sm font-medium text-neutral-800">
-            <input type="checkbox" checked={overrideOn} onChange={(e) => setOverrideOn(e.target.checked)} className="h-4 w-4" />
-            Override the price
-          </label>
-          {overrideOn ? (
-            <div className="mt-2">
-              <label className="block text-xs text-neutral-600" htmlFor={`${id}-override`}>
-                Quoted price each (replaces the calculated price, incl. its add-ons)
-              </label>
-              <div className="relative mt-1">
-                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-neutral-500">$</span>
-                <input id={`${id}-override`} inputMode="decimal" value={overrideText} onChange={(e) => setOverrideText(e.target.value)} aria-invalid={overrideInvalid || undefined} className={cn(control, "h-10 pl-7 tabular-nums")} />
-              </div>
-              <p className="mt-1 text-xs text-neutral-500">The calculated price is kept for reference (admin only).</p>
-            </div>
-          ) : null}
-        </div>
+        <p className="text-xs text-neutral-500">
+          After applying, every part&apos;s price (the piece, each option, chairs, add-ons) can be adjusted on the quote. Price changes you already made are kept for the parts that stay the same.
+        </p>
 
         <div className="rounded-md bg-neutral-900 p-3 text-white">
           <p className="flex justify-between text-sm">
-            <span>Quoted, each</span>
+            <span>Each piece</span>
             <span className="tabular-nums">{perPiece != null ? money(perPiece) : "—"}</span>
           </p>
           <p className="mt-1 flex justify-between text-base font-semibold">
@@ -303,7 +283,7 @@ function ConfiguratorBody({
           <button type="button" className={adminButton.secondary} onClick={onCancel}>
             Cancel
           </button>
-          <button type="button" className={adminButton.primary} onClick={apply} disabled={!qtyValid || overrideInvalid}>
+          <button type="button" className={adminButton.primary} onClick={apply} disabled={!qtyValid}>
             Apply to quote
           </button>
         </div>

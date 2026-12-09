@@ -797,6 +797,10 @@ model QuoteRevision {
   acceptedManuallyById String?
   declinedAt          DateTime?
   declineReason       String?
+  /// Customer-facing: original prices struck through, the adjusted prices and total savings (else final prices only).
+  showDiscounts       Boolean        @default(true)
+  /// Customer-facing: each component's price (else a configured product shows as one package price). Admins always see everything.
+  showItemizedPricing Boolean        @default(true)
   createdById         String?
   createdAt           DateTime       @default(now())
   updatedAt           DateTime       @updatedAt
@@ -834,6 +838,9 @@ model QuoteLineItem {
   /// share this id, so "Edit configuration" can rebuild them together. The PRODUCT line of the group
   /// carries the ConfigurationSnapshot (with the selection and any price override). Null = a plain line.
   configGroup    String?
+  /// LinePricing: which part of the configured product this line prices and the engine's calculated
+  /// unit price (internal reference; unitPriceCents is what is quoted). Null = a plain line.
+  pricing        Json?
 
   @@index([revisionId, position])
 }
@@ -1300,6 +1307,9 @@ model OrderItem {
   position       Int          @default(0)
   /// Configured add-on details (AddOnLineDetails), copied from the accepted quote line.
   addOn          Json?
+  /// Copied from the accepted quote line (QuoteLineItem.configGroup / pricing).
+  configGroup    String?
+  pricing        Json?
   unitPriceCents Int
   quantity       Int      @default(1)
   lineTotalCents Int
@@ -1633,6 +1643,9 @@ model InvoiceLineItem {
   taxable        Boolean      @default(true)
   /// Configured add-on details (AddOnLineDetails), copied from the order's quote line.
   addOn          Json?
+  /// Copied from the quote line (QuoteLineItem.configGroup / pricing).
+  configGroup    String?
+  pricing        Json?
 
   @@index([invoiceId, position])
 }

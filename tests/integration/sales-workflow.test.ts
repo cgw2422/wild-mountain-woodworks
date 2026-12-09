@@ -86,9 +86,11 @@ describe.skipIf(!hasTestDb)("sales workflow: quote → order → invoice → pay
     expect(c).toMatchObject({ email: "jamie@example.com", name: "Jamie Rivers", deliveryAddress: "12 Oak St, Columbus OH" });
     const rev = await prisma.quoteRevision.findFirstOrThrow({ where: { quoteId: quote.id }, include: { lineItems: { orderBy: { position: "asc" } } } });
     expect(rev).toMatchObject({ number: 1, status: "DRAFT", terms: "Standard terms.", depositType: "PERCENTAGE", depositPercentBps: 5000 });
-    // Piece at base + options (1200 + 300 + 600), bench add-on 350 — both × 2.
+    // Piece at its base price, each priced option on its own line (300 + 600), bench add-on 350 — all × 2.
     expect(rev.lineItems.map((l) => [l.kind, l.quantity, l.unitPriceCents])).toEqual([
-      ["PRODUCT", 2, 210000],
+      ["PRODUCT", 2, 120000],
+      ["ADDON", 2, 30000],
+      ["ADDON", 2, 60000],
       ["ADDON", 2, 35000],
     ]);
     expect(rev.totalCents).toBe(490000);
@@ -120,7 +122,7 @@ describe.skipIf(!hasTestDb)("sales workflow: quote → order → invoice → pay
     expect(lines[1]!.unitPriceCents).toBe(-10000); // discounts always negative
     expect(lines[4]!.productId).toBeNull(); // unknown product id dropped
     const audit = await prisma.activityLog.findFirstOrThrow({ where: { type: "quote.pricing_changed" } });
-    expect(audit.message).toMatch(/\$2,100 × 1|1 × \$2,100 → 1 × \$2,000/);
+    expect(audit.message).toMatch(/1 × \$1,200 → 1 × \$2,000/);
     expect((await prisma.quoteRequest.findUniqueOrThrow({ where: { id: quote.id } })).status).toBe("DRAFT");
     // Fixed deposits are capped at the total; NONE is zero.
     expect(await priceDraft(quote.id, undefined, { depositType: "FIXED_AMOUNT", depositAmountCents: 99_999_999 })).toMatchObject({ depositCents: expect.any(Number), balanceCents: 0 });
